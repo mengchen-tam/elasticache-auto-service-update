@@ -1,0 +1,454 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'ElastiCache Automatic Service Update Solution with SNS Notifications'
+
+Parameters:
+  ScheduleMinutes:
+    Type: Number
+    Default: 0
+    MinValue: 0
+    MaxValue: 59
+    Description: 'Cron expression minutes (0-59)'
+    
+  ScheduleHours:
+    Type: Number
+    Default: 2
+    MinValue: 0
+    MaxValue: 23
+    Description: 'Cron expression hours (0-23)'
+    
+  ScheduleDayOfMonth:
+    Type: Number
+    Default: 1
+    MinValue: 1
+    MaxValue: 31
+    Description: 'Cron expression day of month (1-31)'
+    
+  EnableSchedule:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+    Description: 'Enable automatic scheduling. If false, you can only trigger updates manually via Lambda console or CLI'
+    
+  SnsTopicArn:
+    Type: String
+    Default: ''
+    Description: 'Optional: SNS Topic ARN for result notifications after updates complete'
+    
+  EnablePreNotification:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: 'Enable pre-notification 24 hours before updates. Requires SnsTopicArn. Will send notification at 2 PM one day before scheduled update time'
+
+Conditions:
+  EnableScheduleCondition: !Equals [!Ref EnableSchedule, 'true']
+  HasSnsTopicCondition: !Not [!Equals [!Ref SnsTopicArn, '']]
+  EnablePreNotificationCondition: !And 
+    - !Equals [!Ref EnablePreNotification, 'true']
+    - !Not [!Equals [!Ref SnsTopicArn, '']]
+
+Resources:
+  # Lambda执行角色
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-lambda-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws-cn:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ElastiCacheUpdatePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - elasticache:DescribeServiceUpdates
+                  - elasticache:DescribeUpdateActions
+                  - elasticache:BatchApplyUpdateAction
+                Resource: '*'
+              - !If
+                - HasSnsTopicCondition
+                - Effect: Allow
+                  Action:
+                    - sns:Publish
+                  Resource: !Ref SnsTopicArn
+                - !Ref 'AWS::NoValue'
+
+  # EventBridge Scheduler执行角色
+  SchedulerExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-scheduler-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaInvokePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt ElastiCacheUpdateFunction.Arn
+
+  # 预通知Schedule执行角色
+  PreNotificationSchedulerRole:
+    Type: AWS::IAM::Role
+    Condition: EnablePreNotificationCondition
+    Properties:
+      RoleName: !Sub '${AWS::StackName}-pre-notification-scheduler-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: LambdaInvokePolicy
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                Resource: !GetAtt ElastiCacheUpdateFunction.Arn
+
+  # Lambda函数
+  ElastiCacheUpdateFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-elasticache-auto-update'
+      Runtime: python3.12
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 300
+      Environment:
+        Variables:
+          SNS_TOPIC_ARN: !If [HasSnsTopicCondition, !Ref SnsTopicArn, '']
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          from datetime import datetime, timedelta
+          import logging
+
+          logger = logging.getLogger()
+          logger.setLevel(logging.INFO)
+
+          def lambda_handler(event, context):
+              """
+              ElastiCache自动更新主函数
+              """
+              try:
+                  # 检查是否为预通知调用
+                  is_pre_notification = event.get('pre_notification', False)
+                  
+                  if is_pre_notification:
+                      return handle_pre_notification()
+                  else:
+                      return handle_update_execution()
+                      
+              except Exception as e:
+                  logger.error(f"执行失败: {str(e)}")
+                  send_notification(f"ElastiCache更新失败: {str(e)}", "ERROR")
+                  return {
+                      'statusCode': 500,
+                      'body': json.dumps(f'执行失败: {str(e)}')
+                  }
+
+          def handle_pre_notification():
+              """
+              处理预通知：提前一天发送即将更新的通知
+              """
+              try:
+                  elasticache = boto3.client('elasticache')
+                  
+                  # 获取可用的服务更新
+                  response = elasticache.describe_service_updates(
+                      ServiceUpdateStatus=['available']
+                  )
+                  
+                  if not response['ServiceUpdates']:
+                      logger.info("没有可用的服务更新，无需发送预通知")
+                      return {'statusCode': 200, 'body': json.dumps('没有可用更新')}
+                  
+                  # 获取最新更新
+                  latest_update = max(response['ServiceUpdates'], 
+                                    key=lambda x: x.get('ServiceUpdateReleaseDate', datetime.min))
+                  
+                  service_update_name = latest_update['ServiceUpdateName']
+                  
+                  # 获取需要更新的集群
+                  update_actions = elasticache.describe_update_actions(
+                      ServiceUpdateName=service_update_name,
+                      UpdateActionStatus=['not-applied', 'scheduled']
+                  )
+                  
+                  if not update_actions['UpdateActions']:
+                      logger.info("没有集群需要更新，无需发送预通知")
+                      return {'statusCode': 200, 'body': json.dumps('没有集群需要更新')}
+                  
+                  # 统计集群
+                  clusters = []
+                  replication_groups = []
+                  
+                  for action in update_actions['UpdateActions']:
+                      if 'CacheClusterId' in action:
+                          clusters.append(action['CacheClusterId'])
+                      elif 'ReplicationGroupId' in action:
+                          replication_groups.append(action['ReplicationGroupId'])
+                  
+                  # 发送预通知
+                  message = f"""ElastiCache服务更新预通知
+
+          更新名称: {service_update_name}
+          更新严重性: {latest_update.get('ServiceUpdateSeverity', 'N/A')}
+          计划执行时间: 明天凌晨
+
+          待更新集群 ({len(clusters)}个):
+          {', '.join(clusters) if clusters else '无'}
+
+          待更新复制组 ({len(replication_groups)}个):
+          {', '.join(replication_groups) if replication_groups else '无'}
+
+          此更新将在明天的维护窗口自动执行。"""
+                  
+                  send_notification(message, "PRE_NOTIFICATION")
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps('预通知发送成功')
+                  }
+                  
+              except Exception as e:
+                  logger.error(f"预通知失败: {str(e)}")
+                  raise
+
+          def handle_update_execution():
+              """
+              处理实际的更新执行
+              """
+              try:
+                  elasticache = boto3.client('elasticache')
+                  
+                  # 1. 获取可用的服务更新
+                  logger.info("获取可用的服务更新...")
+                  response = elasticache.describe_service_updates(
+                      ServiceUpdateStatus=['available']
+                  )
+                  
+                  if not response['ServiceUpdates']:
+                      logger.info("没有可用的服务更新")
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps('没有可用的服务更新')
+                      }
+                  
+                  # 2. 获取最新的服务更新
+                  latest_update = max(response['ServiceUpdates'], 
+                                    key=lambda x: x.get('ServiceUpdateReleaseDate', datetime.min))
+                  
+                  service_update_name = latest_update['ServiceUpdateName']
+                  logger.info(f"最新服务更新: {service_update_name}")
+                  
+                  # 3. 获取需要此更新的集群
+                  update_actions = elasticache.describe_update_actions(
+                      ServiceUpdateName=service_update_name,
+                      UpdateActionStatus=['not-applied', 'scheduled']
+                  )
+                  
+                  if not update_actions['UpdateActions']:
+                      message = f"没有集群需要应用更新 {service_update_name}"
+                      logger.info(message)
+                      send_notification(f"ElastiCache更新检查完成: {message}", "INFO")
+                      return {
+                          'statusCode': 200,
+                          'body': json.dumps(message)
+                      }
+                  
+                  # 4. 提取集群名称
+                  cluster_names = []
+                  replication_group_ids = []
+                  
+                  for action in update_actions['UpdateActions']:
+                      if 'CacheClusterId' in action:
+                          cluster_names.append(action['CacheClusterId'])
+                      elif 'ReplicationGroupId' in action:
+                          replication_group_ids.append(action['ReplicationGroupId'])
+                  
+                  # 5. 批量应用更新
+                  success_clusters = []
+                  success_replication_groups = []
+                  failed_resources = []
+                  
+                  if cluster_names:
+                      try:
+                          logger.info(f"对集群应用更新: {cluster_names}")
+                          result = elasticache.batch_apply_update_action(
+                              ServiceUpdateName=service_update_name,
+                              CacheClusterIds=cluster_names
+                          )
+                          success_clusters = cluster_names
+                      except Exception as e:
+                          logger.error(f"集群更新失败: {e}")
+                          failed_resources.extend(cluster_names)
+                  
+                  if replication_group_ids:
+                      try:
+                          logger.info(f"对复制组应用更新: {replication_group_ids}")
+                          result = elasticache.batch_apply_update_action(
+                              ServiceUpdateName=service_update_name,
+                              ReplicationGroupIds=replication_group_ids
+                          )
+                          success_replication_groups = replication_group_ids
+                      except Exception as e:
+                          logger.error(f"复制组更新失败: {e}")
+                          failed_resources.extend(replication_group_ids)
+                  
+                  # 6. 发送结果通知
+                  total_success = len(success_clusters) + len(success_replication_groups)
+                  total_failed = len(failed_resources)
+                  
+                  if total_success > 0 or total_failed > 0:
+                      message = f"""ElastiCache服务更新执行完成
+
+          更新名称: {service_update_name}
+
+          成功更新 ({total_success}个):
+          集群: {', '.join(success_clusters) if success_clusters else '无'}
+          复制组: {', '.join(success_replication_groups) if success_replication_groups else '无'}
+
+          失败资源 ({total_failed}个):
+          {', '.join(failed_resources) if failed_resources else '无'}
+
+          状态: {'部分成功' if total_failed > 0 else '全部成功'}"""
+                      
+                      notification_type = "WARNING" if total_failed > 0 else "SUCCESS"
+                      send_notification(message, notification_type)
+                  
+                  return {
+                      'statusCode': 200,
+                      'body': json.dumps({
+                          'message': '服务更新执行完成',
+                          'service_update': service_update_name,
+                          'success_clusters': success_clusters,
+                          'success_replication_groups': success_replication_groups,
+                          'failed_resources': failed_resources
+                      }, default=str)
+                  }
+                  
+              except Exception as e:
+                  logger.error(f"更新执行失败: {str(e)}")
+                  raise
+
+          def send_notification(message, notification_type):
+              """
+              发送SNS通知
+              """
+              sns_topic_arn = os.environ.get('SNS_TOPIC_ARN')
+              
+              if not sns_topic_arn:
+                  logger.info("未配置SNS主题，跳过通知发送")
+                  return
+              
+              try:
+                  sns = boto3.client('sns')
+                  
+                  # 根据通知类型设置主题
+                  subject_prefix = {
+                      'PRE_NOTIFICATION': '[预通知]',
+                      'SUCCESS': '[成功]',
+                      'WARNING': '[警告]',
+                      'ERROR': '[错误]',
+                      'INFO': '[信息]'
+                  }.get(notification_type, '[通知]')
+                  
+                  subject = f"{subject_prefix} ElastiCache自动更新"
+                  
+                  sns.publish(
+                      TopicArn=sns_topic_arn,
+                      Subject=subject,
+                      Message=message
+                  )
+                  
+                  logger.info(f"SNS通知发送成功: {notification_type}")
+                  
+              except Exception as e:
+                  logger.error(f"SNS通知发送失败: {e}")
+
+  # 预通知Schedule（提前一天中午2点）
+  PreNotificationSchedule:
+    Type: AWS::Scheduler::Schedule
+    Condition: EnablePreNotificationCondition
+    Properties:
+      Name: !Sub '${AWS::StackName}-pre-notification-schedule'
+      Description: 'Send pre-notification 24 hours before ElastiCache updates at 2 PM'
+      State: !If [EnableScheduleCondition, 'ENABLED', 'DISABLED']
+      ScheduleExpression: !Sub 'cron(0 14 ${ScheduleDayOfMonth} * ? *)'
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt ElastiCacheUpdateFunction.Arn
+        RoleArn: !GetAtt PreNotificationSchedulerRole.Arn
+        Input: '{"pre_notification": true}'
+
+  # 主更新Schedule
+  ElastiCacheUpdateSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub '${AWS::StackName}-elasticache-update-schedule'
+      Description: '定时触发ElastiCache服务更新'
+      State: !If [EnableScheduleCondition, 'ENABLED', 'DISABLED']
+      ScheduleExpression: !Sub 'cron(${ScheduleMinutes} ${ScheduleHours} ${ScheduleDayOfMonth} * ? *)'
+      FlexibleTimeWindow:
+        Mode: 'OFF'
+      Target:
+        Arn: !GetAtt ElastiCacheUpdateFunction.Arn
+        RoleArn: !GetAtt SchedulerExecutionRole.Arn
+        Input: '{}'
+
+Outputs:
+  LambdaFunctionArn:
+    Description: 'ElastiCache自动更新Lambda函数ARN'
+    Value: !GetAtt ElastiCacheUpdateFunction.Arn
+    
+  MainScheduleArn:
+    Description: '主更新Schedule ARN'
+    Value: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${AWS::StackName}-elasticache-update-schedule'
+    
+  PreNotificationScheduleArn:
+    Condition: EnablePreNotificationCondition
+    Description: 'Pre-notification Schedule ARN'
+    Value: !Sub 'arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/default/${AWS::StackName}-pre-notification-schedule'
+    
+  CronExpression:
+    Description: 'Main update cron expression'
+    Value: !Sub 'cron(${ScheduleMinutes} ${ScheduleHours} ${ScheduleDayOfMonth} * ? *)'
+    
+  PreNotificationCronExpression:
+    Condition: EnablePreNotificationCondition
+    Description: 'Pre-notification cron expression (2 PM one day before main update)'
+    Value: !Sub 'cron(0 14 ${ScheduleDayOfMonth} * ? *)'
+    
+  TestCommand:
+    Description: 'Manual test command for Lambda function'
+    Value: !Sub 'aws lambda invoke --function-name ${ElastiCacheUpdateFunction} --region ${AWS::Region} response.json'
+    
+  TestPreNotificationCommand:
+    Condition: EnablePreNotificationCondition
+    Description: 'Manual test command for pre-notification feature'
+    Value: !Sub 'aws lambda invoke --function-name ${ElastiCacheUpdateFunction} --region ${AWS::Region} --payload "{\"pre_notification\": true}" response.json'
